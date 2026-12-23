@@ -1,4 +1,14 @@
-"""CUDA-only ABR HLS encoder for RunPod Serverless.
+"""CUDA-only ABR HLS encoder for RunPod Serverless (BYO-RunPod).
+
+One public image serves every uploader: all URLs, buckets and secrets arrive
+per job in ``event["input"]``; only the webhook settings may fall back to the
+endpoint template env (``WEBHOOK_URL`` / ``WEBHOOK_SECRET``).
+
+Pipeline: download the source, stream-copy it into 5-minute ``part_XXX.mp4``
+chunks, then encode each chunk to byte-range HLS (one ``.ts`` per resolution
+per chunk, AES-128). Each chunk's ``.ts`` files are uploaded to R2 and deleted
+from ``/tmp`` immediately; the temporary playlists are kept in memory and
+stitched into ``{res}.m3u8`` at the end.
 
 The AES-128 key is written to a short-lived file for FFmpeg and wiped in
 ``finally``. It is never logged or returned in the webhook payload.
@@ -9,11 +19,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import time
-import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +34,13 @@ import boto3
 import requests
 
 DEFAULT_RESOLUTIONS = ["1080p", "720p", "480p", "360p", "270p"]
+TMP_ROOT = Path("/tmp")
+WORKDIR_PREFIX = "encode-"
+SECRET_FIELDS = ("aes_key_hex", "content_key_hex", "r2_access_key", "r2_secret_key", "webhook_secret")
+SENSITIVE_FILE_NAMES = {"content.key", "key_info"}
+CHUNK_SECONDS = 300
+HLS_SEGMENT_SECONDS = 10
+BYTERANGE_RE = re.compile(r"^(\d+)(?:@(\d+))?$")
 
 RENDITIONS: dict[str, dict[str, Any]] = {
     "1080p": {"width": 1920, "height": 1080, "bitrate": "5000k", "bandwidth": 5_500_000},
@@ -43,14 +63,30 @@ class JobError(Exception):
     """Raised when a job payload or encode step is invalid."""
 
 
+@dataclass
+class ByteRangeSegment:
+    duration: float
+    length: int
+    offset: int
+    uri: str
+
+
+@dataclass
+class ChunkPlaylist:
+    """Parsed temporary playlist of one chunk; the chunk file itself is already deleted."""
+
+    key_line: str
+    segments: list[ByteRangeSegment] = field(default_factory=list)
+
+
 def handler(event: dict[str, Any]) -> dict[str, Any]:
     job_id = str(event.get("id") or "")
     raw_input = event.get("input")
     payload = raw_input if isinstance(raw_input, dict) else event
-    workdir = Path("/tmp") / f"encode-{uuid.uuid4().hex}"
+    workdir: Path | None = None
     normalized: dict[str, Any] | None = None
     try:
-        workdir.mkdir(parents=True, exist_ok=True)
+        workdir = Path(tempfile.mkdtemp(prefix=WORKDIR_PREFIX, dir=TMP_ROOT))
         normalized = normalize_payload(payload)
         result = encode_and_publish(normalized, workdir, job_id)
         notify_webhook(normalized, result)
@@ -63,23 +99,39 @@ def handler(event: dict[str, Any]) -> dict[str, Any]:
             "status": "failed",
             "error": _public_error(exc),
         }
-        if normalized is not None:
-            notify_webhook(normalized, failure)
-        elif _safe_str(payload, "webhook_url") or _safe_str(payload, "webhook_callback_url"):
-            try:
-                notify_webhook(normalize_payload(payload, require_key=False), failure)
-            except Exception:
-                pass
+        webhook = normalized or resolve_webhook(payload)
+        if webhook.get("webhook_url") and webhook.get("webhook_secret"):
+            notify_webhook(webhook, failure)
         return failure
     finally:
-        wipe_tree(workdir)
-        if isinstance(payload, dict):
-            for secret_key in ("aes_key_hex", "content_key_hex", "r2_secret_key", "webhook_secret"):
-                if secret_key in payload:
-                    payload[secret_key] = ""
-            nested = payload.get("r2")
-            if isinstance(nested, dict) and "secret_access_key" in nested:
-                nested["secret_access_key"] = ""
+        if workdir is not None:
+            wipe_tree(workdir)
+        scrub_secrets(payload)
+        if normalized is not None:
+            scrub_secrets(normalized)
+
+
+def resolve_webhook(payload: dict[str, Any]) -> dict[str, str]:
+    """Job input wins; the endpoint template env is only a fallback."""
+    return {
+        "webhook_url": first_text(payload, "webhook_url", "webhook_callback_url")
+        or os.environ.get("WEBHOOK_URL", "").strip(),
+        "webhook_secret": first_text(payload, "webhook_secret")
+        or os.environ.get("WEBHOOK_SECRET", "").strip(),
+    }
+
+
+def scrub_secrets(payload: Any) -> None:
+    if not isinstance(payload, dict):
+        return
+    for field_name in SECRET_FIELDS:
+        if field_name in payload:
+            payload[field_name] = ""
+    nested = payload.get("r2")
+    if isinstance(nested, dict):
+        for field_name in ("access_key_id", "secret_access_key"):
+            if field_name in nested:
+                nested[field_name] = ""
 
 
 def normalize_payload(payload: dict[str, Any], require_key: bool = True) -> dict[str, Any]:
@@ -90,10 +142,7 @@ def normalize_payload(payload: dict[str, Any], require_key: bool = True) -> dict
         raise JobError("missing raw video URL")
 
     nested = payload.get("r2") if isinstance(payload.get("r2"), dict) else {}
-    account_id = first_text(payload, "r2_account_id") or _safe_str(nested, "account_id")
-    endpoint = first_text(payload, "r2_endpoint")
-    if not endpoint and account_id:
-        endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
+    endpoint = first_text(payload, "r2_endpoint") or _safe_str(nested, "endpoint")
     access_key = first_text(payload, "r2_access_key") or _safe_str(nested, "access_key_id")
     secret_key = first_text(payload, "r2_secret_key") or _safe_str(nested, "secret_access_key")
     bucket = first_text(payload, "r2_bucket") or _safe_str(nested, "bucket")
@@ -105,8 +154,9 @@ def normalize_payload(payload: dict[str, Any], require_key: bool = True) -> dict
         raise JobError("aes_key_hex must be 16 bytes of hex")
 
     key_uri = require_text(payload, "key_uri")
-    webhook_url = first_text(payload, "webhook_url", "webhook_callback_url")
-    webhook_secret = first_text(payload, "webhook_secret")
+    webhook = resolve_webhook(payload)
+    webhook_url = webhook["webhook_url"]
+    webhook_secret = webhook["webhook_secret"]
     if not webhook_url or not webhook_secret:
         raise JobError("missing webhook configuration")
 
@@ -145,21 +195,40 @@ def encode_and_publish(job: dict[str, Any], workdir: Path, job_id: str) -> dict[
     duration_sec = probe_duration(source)
     audio = probe_has_audio(source)
 
+    output_dir = workdir / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    extract_thumbnail(source, output_dir / "thumbnail.jpg")
+
+    parts = split_source(source, workdir)
+    source.unlink(missing_ok=True)
+
     key_path = workdir / "content.key"
     key_info = workdir / "key_info"
     write_key_material(job["aes_key_hex"], job["key_uri"], key_path, key_info)
     job["aes_key_hex"] = ""
 
-    output_dir = workdir / "output"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    encode_abr(source, output_dir, key_info, job["resolutions"], job["audio_bitrate"], audio)
-    write_master_playlist(output_dir, job["resolutions"])
-    extract_thumbnail(source, output_dir / "thumbnail.jpg")
+    client = r2_client(job)
+    resolutions: list[str] = job["resolutions"]
+    playlists: dict[str, list[ChunkPlaylist]] = {name: [] for name in resolutions}
+    for idx, part in enumerate(parts):
+        for name in resolutions:
+            ts_path, playlist_path = encode_chunk(part, output_dir, key_info, name, idx, job["audio_bitrate"], audio)
+            playlists[name].append(parse_chunk_playlist(playlist_path, ts_path, idx))
+            upload_file(client, job, ts_path)
+            playlist_path.unlink(missing_ok=True)
+            ts_path.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
 
     wipe_file(key_path)
     wipe_file(key_info)
 
-    upload_directory(job, output_dir)
+    for name in resolutions:
+        write_variant_playlist(output_dir / f"{name}.m3u8", playlists[name])
+    write_master_playlist(output_dir, resolutions)
+    for path in sorted(output_dir.iterdir()):
+        if path.is_file() and path.suffix.lower() in (".m3u8", ".jpg"):
+            upload_file(client, job, path)
+
     prefix = job["output_prefix"]
     return {
         "video_id": job["video_id"],
@@ -183,76 +252,210 @@ def download_source(url: str, dest: Path) -> None:
         raise JobError("downloaded video is empty")
 
 
+def split_source(source: Path, workdir: Path) -> list[Path]:
+    """Stream-copy the source into 5-minute ``part_XXX.mp4`` chunks without re-encoding."""
+    command = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+        "-f",
+        "segment",
+        "-segment_time",
+        str(CHUNK_SECONDS),
+        "-reset_timestamps",
+        "1",
+        "-segment_start_number",
+        "0",
+        str(workdir / "part_%03d.mp4"),
+    ]
+    run_ffmpeg(command)
+    parts = sorted(path for path in workdir.glob("part_*.mp4") if path.stat().st_size > 0)
+    if not parts:
+        raise JobError("splitting produced no chunks")
+    return parts
+
+
 def write_key_material(key_hex: str, key_uri: str, key_path: Path, key_info: Path) -> None:
     key_path.write_bytes(bytes.fromhex(key_hex))
     # FFmpeg key info: URI written into the playlist, local key path, optional IV.
     key_info.write_text(f"{key_uri}\n{key_path.as_posix()}\n", encoding="utf-8")
 
 
-def encode_abr(
-    source: Path,
+def encode_chunk(
+    part: Path,
     output_dir: Path,
     key_info: Path,
-    resolutions: list[str],
+    name: str,
+    idx: int,
     audio_bitrate: str,
     audio: bool,
-) -> None:
-    for name in resolutions:
-        spec = RENDITIONS[name]
-        variant = output_dir / name
-        variant.mkdir(parents=True, exist_ok=True)
-        command = [
-            "ffmpeg",
-            "-y",
-            "-hwaccel",
-            "cuda",
-            "-hwaccel_output_format",
-            "cuda",
-            "-i",
-            str(source),
-            "-vf",
-            f"scale_cuda={spec['width']}:{spec['height']}",
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p4",
-            "-b:v",
-            str(spec["bitrate"]),
-            "-maxrate",
-            str(spec["bitrate"]),
-            "-bufsize",
-            str(spec["bitrate"]),
+) -> tuple[Path, Path]:
+    """Encode one chunk/resolution to a single-file byte-range HLS output."""
+    spec = RENDITIONS[name]
+    ts_path = output_dir / f"{name}_part_{idx:03d}.ts"
+    playlist_path = output_dir / f"{name}_part_{idx:03d}.m3u8"
+    command = [
+        "ffmpeg",
+        "-y",
+        "-hwaccel",
+        "cuda",
+        "-hwaccel_output_format",
+        "cuda",
+        "-i",
+        str(part),
+        "-vf",
+        f"scale_cuda={spec['width']}:{spec['height']}",
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p4",
+        "-b:v",
+        str(spec["bitrate"]),
+        "-maxrate",
+        str(spec["bitrate"]),
+        "-bufsize",
+        str(spec["bitrate"]),
+        "-force_key_frames",
+        f"expr:gte(t,n_forced*{HLS_SEGMENT_SECONDS})",
+    ]
+    if audio:
+        command.extend(["-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2"])
+    else:
+        command.append("-an")
+    command.extend(
+        [
+            "-f",
+            "hls",
+            "-hls_time",
+            str(HLS_SEGMENT_SECONDS),
+            "-hls_playlist_type",
+            "vod",
+            "-hls_flags",
+            "single_file",
+            # Each chunk restarts its media sequence at 0, so the IV is pinned per
+            # chunk; the stitched playlist repeats this IV on every #EXT-X-KEY.
+            "-hls_iv",
+            chunk_iv(idx),
+            "-hls_key_info_file",
+            str(key_info),
+            "-hls_segment_filename",
+            str(ts_path),
+            str(playlist_path),
         ]
-        if audio:
-            command.extend(["-c:a", "aac", "-b:a", audio_bitrate, "-ac", "2"])
+    )
+    run_ffmpeg(command)
+    if not ts_path.exists() or ts_path.stat().st_size <= 0:
+        raise JobError(f"chunk {idx} {name} produced no output")
+    return ts_path, playlist_path
+
+
+def chunk_iv(idx: int) -> str:
+    return f"{idx + 1:032x}"
+
+
+def parse_chunk_playlist(playlist_path: Path, ts_path: Path, idx: int) -> ChunkPlaylist:
+    """Read the temporary playlist into memory with every byte range as <length>@<offset>."""
+    if not playlist_path.exists():
+        raise JobError(f"missing chunk playlist {playlist_path.name}")
+    file_size = ts_path.stat().st_size
+    key_line = ""
+    duration: float | None = None
+    pending_range: tuple[int, int] | None = None
+    cursor = 0
+    segments: list[ByteRangeSegment] = []
+    for raw in playlist_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-KEY:"):
+            key_line = with_explicit_iv(line, idx)
+        elif line.startswith("#EXTINF:"):
+            duration = parse_duration(line)
+        elif line.startswith("#EXT-X-BYTERANGE:"):
+            pending_range = parse_byterange(line.split(":", 1)[1], cursor)
+        elif line.startswith("#"):
+            continue
         else:
-            command.append("-an")
-        command.extend(
-            [
-                "-f",
-                "hls",
-                "-hls_time",
-                "6",
-                "-hls_playlist_type",
-                "vod",
-                "-hls_key_info_file",
-                str(key_info),
-                "-hls_segment_filename",
-                str(variant / "seg_%03d.ts"),
-                str(variant / "index.m3u8"),
-            ]
-        )
-        run_ffmpeg(command)
+            if duration is None:
+                raise JobError(f"segment without #EXTINF in {playlist_path.name}")
+            length, offset = pending_range if pending_range is not None else (file_size - cursor, cursor)
+            if length <= 0 or offset + length > file_size:
+                raise JobError(f"byte range outside {ts_path.name}")
+            segments.append(ByteRangeSegment(duration=duration, length=length, offset=offset, uri=ts_path.name))
+            cursor = offset + length
+            duration = None
+            pending_range = None
+    if not segments:
+        raise JobError(f"chunk playlist {playlist_path.name} has no segments")
+    if not key_line:
+        raise JobError(f"chunk playlist {playlist_path.name} is not AES-128 encrypted")
+    return ChunkPlaylist(key_line=key_line, segments=segments)
+
+
+def parse_duration(line: str) -> float:
+    try:
+        return float(line.split(":", 1)[1].split(",", 1)[0])
+    except ValueError as exc:
+        raise JobError("invalid #EXTINF duration") from exc
+
+
+def parse_byterange(value: str, cursor: int) -> tuple[int, int]:
+    match = BYTERANGE_RE.match(value.strip())
+    if not match:
+        raise JobError("invalid #EXT-X-BYTERANGE")
+    length = int(match.group(1))
+    offset = int(match.group(2)) if match.group(2) is not None else cursor
+    return length, offset
+
+
+def with_explicit_iv(key_line: str, idx: int) -> str:
+    if "METHOD=AES-128" not in key_line:
+        raise JobError("chunk playlist is not AES-128 encrypted")
+    if "IV=" in key_line:
+        return key_line
+    return f"{key_line},IV=0x{chunk_iv(idx)}"
+
+
+def write_variant_playlist(dest: Path, chunks: list[ChunkPlaylist]) -> None:
+    """Stitch chunk playlists; each chunk is a separate .ts file, so a discontinuity is required."""
+    if not chunks:
+        raise JobError(f"no chunks for {dest.name}")
+    longest = max(segment.duration for chunk in chunks for segment in chunk.segments)
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:4",
+        f"#EXT-X-TARGETDURATION:{max(1, math.ceil(longest))}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+    ]
+    for position, chunk in enumerate(chunks):
+        if position > 0:
+            lines.append("#EXT-X-DISCONTINUITY")
+        lines.append(chunk.key_line)
+        for segment in chunk.segments:
+            lines.append(f"#EXTINF:{segment.duration:.6f},")
+            lines.append(f"#EXT-X-BYTERANGE:{segment.length}@{segment.offset}")
+            lines.append(segment.uri)
+    lines.append("#EXT-X-ENDLIST")
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_master_playlist(output_dir: Path, resolutions: list[str]) -> None:
-    lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
+    lines = ["#EXTM3U", "#EXT-X-VERSION:4", "#EXT-X-INDEPENDENT-SEGMENTS"]
     for name in resolutions:
         spec = RENDITIONS[name]
         lines.append(
             f"#EXT-X-STREAM-INF:BANDWIDTH={spec['bandwidth']},RESOLUTION={spec['width']}x{spec['height']}"
         )
-        lines.append(f"{name}/index.m3u8")
+        lines.append(f"{name}.m3u8")
     (output_dir / "master.m3u8").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -292,23 +495,22 @@ def extract_thumbnail(source: Path, dest: Path) -> None:
         raise JobError("thumbnail extraction failed")
 
 
-def upload_directory(job: dict[str, Any], output_dir: Path) -> None:
-    client = boto3.client(
+def r2_client(job: dict[str, Any]) -> Any:
+    return boto3.client(
         "s3",
         endpoint_url=job["r2_endpoint"],
         aws_access_key_id=job["r2_access_key"],
         aws_secret_access_key=job["r2_secret_key"],
         region_name="auto",
     )
-    for path in output_dir.rglob("*"):
-        if not path.is_file():
-            continue
-        if path.suffix == ".key" or path.name == "key_info":
-            continue
-        relative = path.relative_to(output_dir).as_posix()
-        key = f"{job['output_prefix']}{relative}"
-        extra = {"ContentType": CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")}
-        client.upload_file(str(path), job["r2_bucket"], key, ExtraArgs=extra)
+
+
+def upload_file(client: Any, job: dict[str, Any], path: Path) -> None:
+    if path.suffix == ".key" or path.name in SENSITIVE_FILE_NAMES:
+        raise JobError("refusing to upload key material")
+    key = f"{job['output_prefix']}{path.name}"
+    extra = {"ContentType": CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")}
+    client.upload_file(str(path), job["r2_bucket"], key, ExtraArgs=extra)
 
 
 def notify_webhook(job: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -397,15 +599,27 @@ def wipe_file(path: Path) -> None:
 
 
 def wipe_tree(path: Path) -> None:
+    """Zero-fill key material, then delete the whole job dir (source, chunks, HLS, key)."""
     if not path.exists():
         return
     for child in path.rglob("*"):
-        if child.is_file():
+        if child.is_file() and (child.name in SENSITIVE_FILE_NAMES or child.suffix == ".key"):
             try:
                 wipe_file(child)
             except OSError:
                 pass
     shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        print(f"workdir cleanup incomplete: {path.name}")
+
+
+def sweep_stale_workdirs() -> None:
+    """Remove job dirs left behind by a crashed process before taking new jobs."""
+    if not TMP_ROOT.exists():
+        return
+    for child in TMP_ROOT.glob(f"{WORKDIR_PREFIX}*"):
+        if child.is_dir():
+            wipe_tree(child)
 
 
 def require_text(payload: dict[str, Any], key: str) -> str:
@@ -436,4 +650,5 @@ def _public_error(exc: Exception) -> str:
 if __name__ == "__main__":
     import runpod
 
+    sweep_stale_workdirs()
     runpod.serverless.start({"handler": handler})
